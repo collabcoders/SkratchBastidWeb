@@ -1,21 +1,25 @@
 # Production deployment
 
 `deploy-production.yml` builds the Angular **skratchbastid** app and deploys the
-static output to the production IIS server (skratchbastid.johnnyja.com) over FTPS.
+static output to the production IIS server (skratchbastid.johnnyja.com) over **SFTP** (key auth). The server moved from FTPS to SFTP on
+2026-12-05 (this repo); the deploy step is copied from LegendsOnlyWeb (same IIS box).
 
 ## One-time setup: add repository secrets
 
 In GitHub: **Settings → Secrets and variables → Actions → New repository secret**. Add:
 
-| Secret            | Value                                                                 |
-|-------------------|-----------------------------------------------------------------------|
-| `FTP_HOST`        | FTP hostname or IP of the VPS (e.g. `skratchbastid.com` or the VPS IP). |
-| `FTP_USERNAME`    | FTP username.                                                         |
-| `FTP_PASSWORD`    | FTP password.                                                         |
-| `FTP_REMOTE_DIR`  | Path to the site's web root as seen over FTP — the folder that holds `index.html` and `web.config`. Often `/` (if the FTP login is rooted at the site) or something like `/skratchbastid.com`. |
+| Secret             | Value |
+|--------------------|-------|
+| `FTP_HOST`         | Server hostname (`host` or `host:port`); `SFTP_HOST` overrides it if set. |
+| `SFTP_USER`        | SFTP (Windows OpenSSH) user. |
+| `SFTP_PRIVATE_KEY` | Whole OpenSSH private key file (no passphrase), BEGIN/END lines included. |
+| `SFTP_HOST_KEY`    | Server host key: bare `ssh-ed25519 AAAA…` or a full `ssh-keyscan` line. |
+| `FTP_REMOTE_DIR`   | This site's web root as SFTP sees it, e.g. `/C:/inetpub/wwwroot/<site>` (Windows `C:\…` form is normalised). |
 
-> Secrets are per-repository, so set these on this repo even if other repos
-> already have secrets with the same names.
+The old `FTP_USERNAME` / `FTP_PASSWORD` secrets are unused and deletable.
+
+The deploy refuses to touch anything unless: the SFTP login works, `FTP_REMOTE_DIR` is writable,
+and its `version.json` commit matches the live https://skratchbastid.johnnyja.com/version.json.
 
 ## How to deploy
 
@@ -26,7 +30,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-Or run it manually: **Actions → Deploy to Production (IIS / FTPS) → Run workflow**.
+Or run it manually: **Actions → Deploy to Production (IIS / SFTP) → Run workflow**.
 
 ## What it does
 
@@ -34,7 +38,7 @@ Or run it manually: **Actions → Deploy to Production (IIS / FTPS) → Run work
    `package-lock.json`, so we can't use `npm ci`) and runs a production build
    (`npm run build` → `dist/skratchbastid`, with `environment.prod.ts` swapped in).
 2. Writes a `version.json` into the build, stamped with the tag version + commit.
-3. Mirrors everything **except** `index.html`/`version.json` up via FTPS first
+3. Mirrors everything **except** `index.html`/`version.json` up via SFTP first
    (deleting stale files), so the new hashed JS/CSS bundles land while the old
    `index.html` still references the old bundles.
 4. Uploads `index.html` and `version.json` **last**, so users only start getting

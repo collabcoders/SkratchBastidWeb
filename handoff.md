@@ -217,3 +217,13 @@ is a user dotfile and does not travel.
 - Verified: `harness doctor` before → `typecheck PASS, build PASS, test FAIL (known_failures)`, exit 1; after → `typecheck PASS, build PASS`, exit 0.
 - `MEMORY.md` Tests line updated to match. No source change; nothing to ship, no tag.
 - Next: if specs are ever added, add a gate literally named `test`. Blockers: none.
+
+## 2026-12-05 — PM: deploy workflow FTPS → SFTP
+
+- Johnny set SFTP secrets (SFTP_HOST/USER/PRIVATE_KEY/HOST_KEY + FTP_REMOTE_DIR) on 2026-12-05; FTP login
+  secrets are gone. Converted `deploy-production.yml` by copying DJJazzyJeffWeb's SFTP step (itself copied from
+  LegendsOnlyWeb, proven on the same box): secrets check, preflight login, writable probe, web-root proof via
+  live https://skratchbastid.johnnyja.com/version.json commit, mirror without `--continue`, index.html +
+  version.json last. `bash -n` OK on every run block. README + MEMORY updated. Shipping as v1.0.015.
+
+_Updated: 2026-12-05 UTC_

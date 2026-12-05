@@ -1,4 +1,4 @@
-name: Deploy to Production (IIS / FTPS)
+name: Deploy to Production (IIS / SFTP)
 
 # Deploys when you push a version tag like v1.0.0, v1.2.3, etc.
 # You can also trigger it manually from the Actions tab ("Run workflow").
@@ -20,6 +20,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Check deploy secrets
+        env:
+          SFTP_HOST: ${{ secrets.SFTP_HOST || secrets.FTP_HOST }}
+          SFTP_USER: ${{ secrets.SFTP_USER }}
+          SFTP_PRIVATE_KEY: ${{ secrets.SFTP_PRIVATE_KEY }}
+          SFTP_HOST_KEY: ${{ secrets.SFTP_HOST_KEY }}
+          REMOTE_DIR: ${{ secrets.FTP_REMOTE_DIR }}
+        run: |
+          missing=""
+          [ -n "$SFTP_HOST" ]        || missing="$missing SFTP_HOST(or FTP_HOST)"
+          [ -n "$SFTP_USER" ]        || missing="$missing SFTP_USER"
+          [ -n "$SFTP_PRIVATE_KEY" ] || missing="$missing SFTP_PRIVATE_KEY"
+          [ -n "$SFTP_HOST_KEY" ]    || missing="$missing SFTP_HOST_KEY"
+          [ -n "$REMOTE_DIR" ]       || missing="$missing FTP_REMOTE_DIR"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secret(s):$missing — Settings → Secrets and variables → Actions (see .github/workflows/README.md)."
+            exit 1
+          fi
 
       # @angular/cli 22 requires Node ^22.22.3 || ^24.15.0 || >=26.0.0.
       # Pinning '22.22' picks the latest 22.22.x, which satisfies that.
@@ -100,8 +119,14 @@ jobs:
           JSON
           cat "${{ github.workspace }}/dist/skratchbastid/version.json"
 
+      # apt-get update can hang for 20+ minutes when Azure's Ubuntu mirror is unreachable.
       - name: Install lftp
-        run: sudo apt-get update && sudo apt-get install -y lftp
+        timeout-minutes: 6
+        run: |
+          sudo sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g' \
+            /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
+          sudo apt-get install -y --no-install-recommends lftp
 
       # Deploy flow for a static SPA (no app_offline.htm — that only works for
       # ASP.NET apps, and this site is plain static files):
@@ -112,60 +137,151 @@ jobs:
       #      the new index.html once the bundles it references already exist.
       # cmd:fail-exit yes => if a step fails the script stops and the job is marked
       # failed; re-run the workflow to recover.
-      - name: Deploy over FTPS
+      - name: Deploy over SFTP
         env:
-          FTP_HOST: ${{ secrets.FTP_HOST }}
-          FTP_USER: ${{ secrets.FTP_USERNAME }}
-          LFTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          SFTP_HOST: ${{ secrets.SFTP_HOST || secrets.FTP_HOST }}
+          SFTP_USER: ${{ secrets.SFTP_USER }}
+          SFTP_PRIVATE_KEY: ${{ secrets.SFTP_PRIVATE_KEY }}
+          SFTP_HOST_KEY: ${{ secrets.SFTP_HOST_KEY }}
           REMOTE_DIR: ${{ secrets.FTP_REMOTE_DIR }}
         run: |
           LOCAL_DIR="${{ github.workspace }}/dist/skratchbastid"
 
-          # Belt-and-suspenders: retry the whole lftp deploy up to 3 times. lftp's
-          # own per-file retries (net:max-retries) handle blips within a run; this
-          # outer loop covers a run that dies outright (dropped control connection,
-          # auth timeout). mirror is re-runnable — a retry just re-uploads whatever
-          # is missing/stale and the final index.html/version.json puts always win.
-          deploy() {
-          lftp --env-password -u "$FTP_USER" "$FTP_HOST" <<EOF
-          set ftp:ssl-force true
-          set ftp:ssl-protect-data true
-          set ssl:verify-certificate no
-          # IIS FTPS ties the data connection's TLS session to the control
-          # connection's and rejects data channels that don't resume it. TLS 1.3
-          # delivers session tickets asynchronously, so lftp intermittently opens
-          # a data connection before the ticket is ready and IIS rejects it (the
-          # random "max-retries exceeded" failures). Forcing TLS 1.2 makes the
-          # resumption deterministic. (ssl:priority is a GnuTLS string; Ubuntu's
-          # lftp is built against GnuTLS. Ignored harmlessly on OpenSSL builds.)
-          set ssl:priority "NORMAL:-VERS-TLS1.3"
-          set ftp:passive-mode true
-          # Be generous so a transient data-channel hiccup self-heals instead of
-          # failing the whole deploy.
+          # SFTP_HOST may be "host" or "host:port".
+          HOST="${SFTP_HOST%%:*}"
+          PORT="${SFTP_HOST##*:}"
+          [ "$PORT" != "$SFTP_HOST" ] || PORT=22
+
+          # Accept the Windows forms too: C:\inetpub\site, C:/inetpub/site -> /C:/inetpub/site
+          # (Windows OpenSSH's SFTP path form). Trim whitespace and trailing slashes.
+          REMOTE_DIR="$(printf '%s' "$REMOTE_DIR" | tr -d '\r\n' | tr '\\' '/' \
+                        | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s#^([A-Za-z]):#/\1:#; s#(.)/+$#\1#')"
+          case "$REMOTE_DIR" in
+            /|/[A-Za-z]:|/[A-Za-z]:/|.|./|"") echo "::error::FTP_REMOTE_DIR '$REMOTE_DIR' is a root folder — refusing to mirror with --delete into it."; exit 1 ;;
+          esac
+
+          SSH_DIR="$RUNNER_TEMP/sftp-deploy"
+          mkdir -p "$SSH_DIR" && chmod 700 "$SSH_DIR"
+          # Tolerate Windows line endings / a missing final newline (ssh refuses both).
+          printf '%s\n' "$SFTP_PRIVATE_KEY" | tr -d '\r' > "$SSH_DIR/id"
+          chmod 600 "$SSH_DIR/id"
+          # SFTP_HOST_KEY: bare "ssh-ed25519 AAAA..." or a full ssh-keyscan line.
+          KEY_LINE="$(printf '%s' "$SFTP_HOST_KEY" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e '/^$/d' | head -1)"
+          case "$KEY_LINE" in
+            ssh-*|ecdsa-*|sk-*) HOST_PREFIX="$HOST"; [ "$PORT" = 22 ] || HOST_PREFIX="[$HOST]:$PORT"
+                                KEY_LINE="$HOST_PREFIX $KEY_LINE" ;;
+          esac
+          printf '%s\n' "$KEY_LINE" > "$SSH_DIR/known_hosts"
+          chmod 600 "$SSH_DIR/known_hosts"
+          ssh-keygen -l -f "$SSH_DIR/known_hosts" || { echo "::error::SFTP_HOST_KEY is not a valid OpenSSH public key / known_hosts line."; exit 1; }
+          ssh-keygen -y -f "$SSH_DIR/id" >/dev/null 2>&1 || { echo "::error::SFTP_PRIVATE_KEY is not a valid OpenSSH private key (paste the whole file, BEGIN/END lines included)."; exit 1; }
+
+          # Preflight: one real SFTP login, so a bad key / host key fails in seconds with a
+          # readable message instead of disappearing into lftp's reconnect loop.
+          SSH_OPTS="-i $SSH_DIR/id -o IdentitiesOnly=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=30"
+          sftp_batch() { sftp -b - $SSH_OPTS -P "$PORT" "$SFTP_USER@$HOST"; }
+          if ! PRE="$(echo quit | sftp $SSH_OPTS -P "$PORT" "$SFTP_USER@$HOST" 2>&1)"; then
+            echo "$PRE"
+            case "$PRE" in
+              *"Host key verification failed"*|*"REMOTE HOST IDENTIFICATION HAS CHANGED"*|*"No "*" host key is known"*)
+                echo "::error::SFTP host key for $HOST does not match SFTP_HOST_KEY. Get the current one with: ssh-keyscan -p $PORT $HOST" ;;
+              *"Permission denied"*)
+                echo "::error::SFTP login refused for $SFTP_USER@$HOST with SFTP_PRIVATE_KEY (public key not authorized, or wrong SFTP_USER)." ;;
+              *)
+                echo "::error::Cannot reach $HOST:$PORT over SFTP." ;;
+            esac
+            exit 1
+          fi
+          echo "OK: SFTP login to $SFTP_USER@$HOST:$PORT"
+
+          # The deploy folder must exist and be writable BEFORE anything is uploaded or deleted.
+          PROBE=".deploy-probe-$GITHUB_RUN_ID"
+          : > "$SSH_DIR/probe"
+          if ! OUT="$(printf 'cd "%s"\nput "%s" "%s"\nrm "%s"\n' "$REMOTE_DIR" "$SSH_DIR/probe" "$PROBE" "$PROBE" | sftp_batch 2>&1)"; then
+            echo "$OUT"
+            case "$OUT" in
+              *"Permission denied"*)
+                echo "::error::FTP_REMOTE_DIR exists but $SFTP_USER cannot write to it. On the server (admin PowerShell): icacls \"<site folder>\" /grant \"$SFTP_USER:(OI)(CI)M\" /T" ;;
+              *)
+                # Show the deepest part of FTP_REMOTE_DIR that does exist, so the fix is obvious.
+                D="$REMOTE_DIR"
+                while :; do
+                  P="${D%/*}"; [ -n "$P" ] || P=/
+                  [ "$P" != "$D" ] || break
+                  D="$P"
+                  if printf 'cd "%s"\n' "$D" | sftp_batch >/dev/null 2>&1; then
+                    echo "--- Deepest existing parent of FTP_REMOTE_DIR: $D"
+                    printf 'cd "%s"\nls -1\n' "$D" | sftp_batch 2>&1 || true
+                    break
+                  fi
+                  [ "$D" != / ] || break
+                done
+                echo "--- SFTP home folder of this user:"
+                printf 'pwd\n' | sftp_batch 2>&1 || true
+                echo "--- /C:/inetpub/wwwroot:"
+                printf 'ls -1 /C:/inetpub/wwwroot\n' | sftp_batch 2>&1 || true
+                echo "::error::FTP_REMOTE_DIR does not exist over SFTP. Set it to the site folder as SFTP sees it: absolute like /C:/inetpub/wwwroot/<site> (forward slashes, leading slash on Windows) or relative to the home folder listed above." ;;
+            esac
+            exit 1
+          fi
+          echo "OK: remote folder exists and is writable"
+
+          # The mirror runs with --delete, so prove FTP_REMOTE_DIR is the site's web root
+          # first: the remote version.json must carry the commit the live site reports.
+          # A writable but wrong folder passes the probe above and would get wiped.
+          LIVE_COMMIT="$(curl -fsS --max-time 15 https://skratchbastid.johnnyja.com/version.json | sed -nE 's/.*"commit" *: *"([0-9a-f]+)".*/\1/p' | head -1 || true)"
+          if [ -n "$LIVE_COMMIT" ]; then
+            rm -f "$SSH_DIR/remote-version.json"
+            printf 'cd "%s"\n-get version.json "%s"\n' "$REMOTE_DIR" "$SSH_DIR/remote-version.json" | sftp_batch >/dev/null 2>&1 || true
+            REMOTE_COMMIT="$(sed -nE 's/.*"commit" *: *"([0-9a-f]+)".*/\1/p' "$SSH_DIR/remote-version.json" 2>/dev/null | head -1)"
+            if [ "$REMOTE_COMMIT" != "$LIVE_COMMIT" ]; then
+              printf 'cd "%s"\nls -1\n' "$REMOTE_DIR" | sftp_batch 2>&1 || true
+              echo "::error::FTP_REMOTE_DIR is not the folder serving https://skratchbastid.johnnyja.com (its version.json commit '${REMOTE_COMMIT:-none}' != live '$LIVE_COMMIT'). Nothing was uploaded or deleted."
+              exit 1
+            fi
+            echo "OK: FTP_REMOTE_DIR serves https://skratchbastid.johnnyja.com (commit ${LIVE_COMMIT::7})"
+          else
+            echo "Live version.json unreadable (first deploy?) — skipping the web-root check."
+          fi
+
+          # Connection settings shared by every lftp invocation (unquoted heredoc so
+          # $SSH_OPTS expands). No net:persist-retries (it loops forever on 5xx replies).
+          cat > /tmp/lftp_common <<CFG
+          set sftp:connect-program "ssh -a -x $SSH_OPTS"
+          set sftp:auto-confirm no
+          set mirror:parallel-transfer-count 1
           set net:max-retries 10
-          set net:persist-retries 10
           set net:timeout 60
           set net:reconnect-interval-base 5
-          set net:reconnect-interval-multiplier 1.5
+          set net:reconnect-interval-multiplier 1
           set cmd:fail-exit yes
           set xfer:clobber on
+          CFG
+
+          cat /tmp/lftp_common - > /tmp/lftp_mirror <<MIRROR
           mirror -R --delete --verbose --exclude-glob index.html --exclude-glob version.json "$LOCAL_DIR" "$REMOTE_DIR"
+          bye
+          MIRROR
+
+          # index.html + version.json go LAST so users never load a half-mirrored site.
+          cat /tmp/lftp_common - > /tmp/lftp_final <<FINAL
           put -O "$REMOTE_DIR" "$LOCAL_DIR/index.html"
           put -O "$REMOTE_DIR" "$LOCAL_DIR/version.json"
           bye
-          EOF
+          FINAL
+
+          run_lftp() { lftp -u "$SFTP_USER," -p "$PORT" "sftp://$HOST" < "$1"; }
+          retry() {
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              echo "::group::$1 attempt $attempt"
+              if run_lftp "$1"; then echo "::endgroup::"; return 0; fi
+              echo "::endgroup::"
+              echo "$1 attempt $attempt failed; retrying in 15s..."
+              sleep 15
+            done
+            echo "::error::$1 failed after 10 attempts (the connection kept dropping the transfer)."
+            return 1
           }
 
-          for attempt in 1 2 3; do
-            echo "::group::FTPS deploy attempt $attempt/3"
-            if deploy; then
-              echo "Deploy succeeded on attempt $attempt."
-              echo "::endgroup::"
-              exit 0
-            fi
-            echo "::endgroup::"
-            echo "::warning::FTPS deploy attempt $attempt failed."
-            if [ "$attempt" -lt 3 ]; then sleep 15; fi
-          done
-          echo "::error::FTPS deploy failed after 3 attempts."
-          exit 1
+          retry /tmp/lftp_mirror
+          retry /tmp/lftp_final
