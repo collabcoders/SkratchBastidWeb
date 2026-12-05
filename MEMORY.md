@@ -45,7 +45,7 @@
 
 ### Deploy
 - Tag-triggered SFTP mirror to IIS (converted from FTPS 2026-12-05; same box + step as DJJazzyJeffWeb/LegendsOnlyWeb) — `.github/workflows/deploy-production.yml`, on `v*` tags or manual dispatch. Secrets SFTP_HOST/SFTP_USER/SFTP_PRIVATE_KEY/SFTP_HOST_KEY/FTP_REMOTE_DIR.
-- Tag format is `v1.0.0NN`. Latest `v1.0.014` (deployed 2026-11-03, green; ~12-13 min tag→live, mostly the FTPS step). Next tag: `v1.0.015`.
+- Tag format is `v1.0.0NN`. Latest `v1.0.015` (deployed 2026-12-05 over SFTP, green; ~4 min tag→live). Next tag: `v1.0.016`.
 - **Live app host: `https://skratchbastid.johnnyja.com`** (IIS 10, confirmed by Johnny 2026-11-01; `/version.json` there = the deployed tag). `skratchbastid.com` / `www.` is a separate Cloudflare-fronted **Nuxt** site — NOT this app; never use it to check a deploy.
 - Confirm a deploy landed by polling that `version.json` for the new tag, not by a green run.
 - Deploy downgrade guard reads `https://skratchbastid.johnnyja.com/version.json` and extracts the version with `grep -o`. Fixed 2026-11-01: it used to curl skratchbastid.com without `-L`, got 301 HTML and silently passed every deploy, and its line-based `sed` could not parse the multi-line JSON. Simulated against live 1.0.012: v1.0.013 OK, v1.0.012 refused (same), v1.0.011 refused (downgrade).

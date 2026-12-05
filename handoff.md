@@ -227,3 +227,5 @@ is a user dotfile and does not travel.
   version.json last. `bash -n` OK on every run block. README + MEMORY updated. Shipping as v1.0.015.
 
 _Updated: 2026-12-05 UTC_
+
+- v1.0.015 deployed green over SFTP (after replacing SFTP_HOST_KEY with the scanned host key); live version.json = 1.0.015+45936a2.
